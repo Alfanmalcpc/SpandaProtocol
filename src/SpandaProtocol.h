@@ -7,9 +7,9 @@
 #endif
 
 // ============================================================================
-//  SPANDA — Library Protokol IoT, Kanvas Widget & Kendali Hardware v1.0
+//  SPANDA — Library Protokol IoT, Kanvas Widget & Kendali Hardware v0.0.2
 //  Fokus     : Web/APK IoT Kanvas Bebas (OLED, LCD, LED, GPIO, MCP23017,
-//              PWM/Servo, Sensor, Sinyal RF/Wi-Fi) + ID Proyek Lepas-Pasang
+//              PWM/Servo, Multi-Sensor Feed, Sinyal RF/Wi-Fi) + ID Proyek Lepas-Pasang
 //  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
 //
 //  Catatan Arsitektur:
@@ -227,6 +227,60 @@ static inline String buildTelemetryJson(const String& projectId, const Telemetry
   j += "}";
   return j;
 }
+
+// Kontainer Multi-Sensor Bawaan (hingga 64 sensor / kanal analog CD74HC4067 / I2C sekaligus)
+class SensorFeed {
+public:
+  static constexpr uint8_t MAX_SENSORS = 64;
+
+  struct Entry {
+    char  key[24];
+    float value;
+    bool  used;
+  };
+
+  void clear() {
+    for (uint8_t i = 0; i < MAX_SENSORS; i++) _items[i].used = false;
+  }
+
+  // Simpan / perbarui nilai sensor (contoh: feed.set("temp", 31.4f), feed.set("ch0", 1250.0f))
+  bool set(const char* key, float value) {
+    if (!key || key[0] == '\0' || isnan(value) || isinf(value)) return false;
+    int freeIdx = -1;
+    for (uint8_t i = 0; i < MAX_SENSORS; i++) {
+      if (_items[i].used && strncmp(_items[i].key, key, sizeof(_items[i].key)) == 0) {
+        _items[i].value = value;
+        return true;
+      }
+      if (!_items[i].used && freeIdx < 0) freeIdx = (int)i;
+    }
+    if (freeIdx < 0) return false;
+    strncpy(_items[freeIdx].key, key, sizeof(_items[freeIdx].key) - 1);
+    _items[freeIdx].key[sizeof(_items[freeIdx].key) - 1] = '\0';
+    _items[freeIdx].value = value;
+    _items[freeIdx].used  = true;
+    return true;
+  }
+
+  String toJsonObject() const {
+    String j = "{";
+    bool first = true;
+    for (uint8_t i = 0; i < MAX_SENSORS; i++) {
+      if (!_items[i].used) continue;
+      if (!first) j += ",";
+      j += "\"";
+      j += escapeJson(String(_items[i].key));
+      j += "\":";
+      j += String(_items[i].value, 2);
+      first = false;
+    }
+    j += "}";
+    return j;
+  }
+
+private:
+  Entry _items[MAX_SENSORS] = {};
+};
 #endif
 
 } // namespace SpandaProto
