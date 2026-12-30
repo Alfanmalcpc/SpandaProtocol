@@ -1,20 +1,18 @@
 # SpandaProtocol
 
-**SpandaProtocol** is a standalone, header-only Arduino C++ library for the **Spanda IoT Canvas & Hardware Control Ecosystem** (`https://spanda.bajza.my.id`).
+**SpandaProtocol** (`v0.0.3`) is a standalone, header-only Arduino C++ library for the **Spanda Studio IoT Canvas & Hardware Control Ecosystem** (`https://spanda.bajza.my.id`).
 
-It is designed to run completely independently for standalone ESP32 IoT projects (`sp-xxxxxxxx`), while supporting detachable linking with the companion **Vega Data Center** ecosystem (`VegaProtocol`).
+It connects ESP32 boards **directly to Spanda Studio without requiring Vega**, while remaining 100% compatible with optional detachable Vega Data Center linking (`VegaProtocol`).
 
-## Features
+## What's New in v0.0.3
 
-- **Detachable Project ID Binding (`SpandaProto::ProjectBinding`):**
-  - Bind unique Spanda project IDs (`sp-xxxxxxxx`) in standalone mode or optionally link/unlink to a Vega cluster without breaking your IoT canvas layout.
-  - CSV helper utilities (`projectIdsCsvToJsonArray`, `hasProjectId`) for multi-project nodes.
-- **Chip-Aware Strapping Pin Guard (`SpandaProto::isSafeIoPin` / `isSafeLocalPin`):**
-  - Automatic protection against strapping, flash, PSRAM, and USB pins across **ESP32-S3**, **ESP32 Dual-Core**, and **ESP32-C3**.
-- **Widget Target Mapping (`SpandaProto::WidgetTarget` & `parseTargetName`):**
-  - Built-in enums and parsers for `oled`, `lcd`, `led`, `gpio`, `mcp` (`MCP23017`), `pwm`, `servo`, `pins`, `signal`, `sensor`, and `autoprobe`.
-- **Real-Time Telemetry JSON Builder (`SpandaProto::Telemetry` & `buildTelemetryJson`):**
-  - Compact JSON payload builder with safe string escaping for RSSI, free heap, CPU load, detected I/O module flags, and MCP23017 port states.
+- **Built-in Standalone Cloud Client (`SpandaProto::StandaloneClient`):**
+  - Connect directly to `POST /api/spanda/node/sync` using only your Spanda Project ID (`sp-xxxxxxxx`) and Device Key (`spk_...`) — zero Vega dependency.
+  - Non-blocking `spanda.loop(sensors)` automatically streams system metrics (`chipTemp`, `rssi`, `heap`, `uptime`, `cpu`) plus all your custom sensors, and receives live widget commands from the canvas.
+- **64-Sensor Real-Time Feed (`SpandaProto::SensorFeed`):**
+  - Supports all 58+ built-in Spanda Studio sensors, 16-channel analog CD74HC4067/ADC helpers (`sensors.setChannel(0, mV)` -> `ch0..ch15`), and unlimited custom keys.
+- **Zero-Dependency JSON Helpers & Safe Auto-GPIO Executor:**
+  - `extractJsonString`, `extractJsonInt`, `extractJsonFloat`, `extractJsonBool`, and `applySafeGpioCommand` with automatic chip-aware **Strapping Pin Guard** across ESP32-S3, ESP32 Dual-Core, and ESP32-C3.
 
 ## Supported Architectures
 
@@ -24,41 +22,42 @@ It is designed to run completely independently for standalone ESP32 IoT projects
 
 ### Arduino Library Manager (once indexed)
 1. Open Arduino IDE.
-2. Go to **Tools -> Manage Libraries...** (or Library Manager sidebar).
+2. Go to **Tools -> Manage Libraries...**.
 3. Search for **SpandaProtocol** and click **Install**.
 
 ### Manual Installation (.ZIP)
 1. Download the latest release ZIP from GitHub Releases.
 2. In Arduino IDE, go to **Sketch -> Include Library -> Add .ZIP Library...** and select the downloaded archive.
 
-## Quick Start
+## Quick Start (Standalone Mode — No Vega Needed)
 
 ```cpp
+#include <WiFi.h>
 #include <SpandaProtocol.h>
 
-using namespace SpandaProto;
-
-ProjectBinding proj;
+SpandaProto::StandaloneClient spanda;
+SpandaProto::SensorFeed       sensors;
 
 void setup() {
   Serial.begin(115200);
-  proj.set("sp-a1b2c3d4");
+  WiFi.begin("YOUR_WIFI", "YOUR_PASS");
+  while (WiFi.status() != WL_CONNECTED) delay(300);
 
-  if (isSafeLocalPin(4)) {
-    pinMode(4, OUTPUT);
-  }
+  // Copy Project ID & Device Key from Spanda Studio sidebar
+  spanda.begin("sp-xxxxxxxx", "spk_xxxxxxxxxxxxxxxxxxxxxxxx");
 }
 
 void loop() {
-  Telemetry t = { -60, ESP.getFreeHeap() / 1024, 10, IO_OLED_SSD1306, 0, 0, 280, 600 };
-  Serial.println(buildTelemetryJson(String(proj.projectId), t));
-  delay(2000);
+  sensors.set("temp", 29.5f);
+  sensors.set("hum", 60.0f);
+  spanda.loop(sensors);
+  delay(20);
 }
 ```
 
 ## Ecosystem Links
 
-- Spanda Web Platform: https://spanda.bajza.my.id
+- Spanda Studio Web Platform: https://spanda.bajza.my.id
 - Companion Data Center Library: https://github.com/Alfanmalcpc/VegaProtocol
 
 ## License

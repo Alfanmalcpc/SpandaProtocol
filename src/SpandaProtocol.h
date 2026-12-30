@@ -2,27 +2,30 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 #ifdef ARDUINO
   #include <Arduino.h>
 #endif
 
 // ============================================================================
-//  SPANDA — Library Protokol IoT, Kanvas Widget & Kendali Hardware v0.0.2
+//  SPANDA — Library Protokol IoT, Kanvas Widget & Kendali Hardware v0.0.3
 //  Fokus     : Web/APK IoT Kanvas Bebas (OLED, LCD, LED, GPIO, MCP23017,
-//              PWM/Servo, Multi-Sensor Feed, Sinyal RF/Wi-Fi) + ID Proyek Lepas-Pasang
+//              PWM/Servo, RGB, Relay, Multi-Sensor 64-Kanal, Sinyal RF/Wi-Fi)
+//              + Mode Mandiri Langsung ke Spanda Cloud (Tanpa Wajib Vega)
 //  Arsitektur: ESP32-S3 | ESP32 Dual-Core | ESP32-C3
 //
 //  Catatan Arsitektur:
 //    Library ini BERDIRI SENDIRI (tidak wajib menyertakan VegaProtocol.h).
-//    - Mode Mandiri (Standalone IoT): gunakan SpandaProtocol.h saja dengan
-//      Project ID unik (`sp-xxxxxxxx`).
-//    - Mode Tertaut Vega (Detachable): ID proyek Spanda otomatis masuk ke
-//      tiket Wi-Fi Provisioning Vega dan tetap bisa dilepas-pasang kapan saja.
+//    - Mode Mandiri (Standalone IoT): gunakan SpandaProto::StandaloneClient
+//      dengan Project ID (`sp-xxxxxxxx`) & Device Key (`spk_...`) dari Spanda
+//      Studio untuk sinkronisasi 64 sensor & kendali hardware secara langsung.
+//    - Mode Tertaut Vega (Opsional): ID proyek Spanda tetap dapat ditautkan
+//      atau dilepas kapan saja tanpa merusak tata letak kanvas.
 // ============================================================================
 
 namespace SpandaProto {
 
-static constexpr uint8_t  SPANDA_VER         = 0x01;
+static constexpr uint8_t  SPANDA_VER         = 0x03;
 static constexpr uint8_t  MAX_LINKED_PROJ    = 8;
 static constexpr size_t   MAX_PROJECT_ID_LEN = 24;
 
@@ -34,20 +37,24 @@ enum ChipType : uint8_t {
   CHIP_ESP32_S3 = 3
 };
 
-// Target Kendali Widget dari Kanvas Spanda
+// Target Kendali Widget dari Kanvas Spanda (16 tampilan studio)
 enum WidgetTarget : uint8_t {
   TARGET_NONE      = 0x00,
   TARGET_OLED      = 0x01, // Layar OLED SSD1306 I2C (4 baris)
   TARGET_LCD       = 0x02, // Layar LCD 16x2 I2C (2 baris)
-  TARGET_LED       = 0x03, // Kontrol LED / Output Digital (GPIO atau MCP23017)
-  TARGET_GPIO      = 0x04, // Output/Input GPIO langsung
+  TARGET_LED       = 0x03, // Kontrol LED / RGB / Output Digital (GPIO atau MCP23017)
+  TARGET_GPIO      = 0x04, // Output/Input GPIO langsung, PWM, Relay, Servo
   TARGET_MCP23017  = 0x05, // Ekspander I2C 16-kanal (Port A 0..7, Port B 8..15)
   TARGET_PWM       = 0x06, // Kontrol kecerahan / kecepatan motor PWM
   TARGET_SERVO     = 0x07, // Sudut Servo 0..180 derajat
   TARGET_PINS      = 0x08, // Pemetaan ulang pin GPIO Matrix
   TARGET_SIGNAL    = 0x09, // Pemindaian sinyal Wi-Fi / RF & telemetri
   TARGET_SENSOR    = 0x0A, // Permintaan baca sensor I2C/analog
-  TARGET_AUTOPROBE = 0x0B  // Pindai otomatis modul I2C/UART
+  TARGET_AUTOPROBE = 0x0B, // Pindai otomatis modul I2C/UART
+  TARGET_RGB       = 0x0C, // Kontrol warna LED RGB / WS2812
+  TARGET_RELAY     = 0x0D, // Kontrol modul Relay / Buzzer (Latch & Pulse)
+  TARGET_SWARM     = 0x0E, // Perintah komputasi paralel Swarm
+  TARGET_TERMINAL  = 0x0F  // Perintah terminal serial
 };
 
 // Bitmask Modul Hardware IoT Terdeteksi (selaras dengan Spanda & Vega)
@@ -70,7 +77,7 @@ enum IoCmd : uint8_t {
   CMD_SPANDA_PING  = 0x41  // Cek koneksi proyek Spanda
 };
 
-// Identitas Proyek Spanda Lepas-Pasang (dapat terhubung ke Vega atau mandiri)
+// Identitas Proyek Spanda Lepas-Pasang (mandiri atau opsional tertaut Vega)
 struct ProjectBinding {
   char projectId[MAX_PROJECT_ID_LEN];
   char linkedVegaId[MAX_PROJECT_ID_LEN];
@@ -144,6 +151,14 @@ static inline ChipType detectLocalChip() {
 #endif
 }
 
+static inline const char* detectLocalChipName() {
+  switch (detectLocalChip()) {
+    case CHIP_ESP32_S3: return "ESP32-S3";
+    case CHIP_ESP32_C3: return "ESP32-C3";
+    default:            return "ESP32";
+  }
+}
+
 static inline bool isSafeLocalPin(int8_t pin) {
   return isSafeIoPin(detectLocalChip(), pin);
 }
@@ -164,6 +179,10 @@ static inline WidgetTarget parseTargetName(const String& raw) {
   if (t == "signal")    return TARGET_SIGNAL;
   if (t == "sensor")    return TARGET_SENSOR;
   if (t == "autoprobe") return TARGET_AUTOPROBE;
+  if (t == "rgb")       return TARGET_RGB;
+  if (t == "relay")     return TARGET_RELAY;
+  if (t == "swarm")     return TARGET_SWARM;
+  if (t == "terminal")  return TARGET_TERMINAL;
   return TARGET_NONE;
 }
 
@@ -177,6 +196,106 @@ static inline String escapeJson(const String& in) {
     else if (c >= 0x20) out += c;
   }
   return out;
+}
+
+// Helper ringan pembaca JSON tanpa perlu dependency eksternal
+static inline String extractJsonString(const String& json, const char* key, const String& fallback = "") {
+  if (!key || !key[0]) return fallback;
+  String pat = String("\"") + key + "\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return fallback;
+  int colon = json.indexOf(':', idx + pat.length());
+  if (colon < 0) return fallback;
+  int p = colon + 1;
+  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) p++;
+  if (p >= (int)json.length() || json[p] != '\"') return fallback;
+  p++;
+  String out;
+  while (p < (int)json.length()) {
+    char c = json[p++];
+    if (c == '\\' && p < (int)json.length()) {
+      char n = json[p++];
+      if (n == 'n') out += '\n';
+      else if (n == 'r') out += '\r';
+      else if (n == 't') out += '\t';
+      else out += n;
+    } else if (c == '\"') {
+      return out;
+    } else {
+      out += c;
+    }
+  }
+  return fallback;
+}
+
+static inline long extractJsonInt(const String& json, const char* key, long fallback = 0) {
+  if (!key || !key[0]) return fallback;
+  String pat = String("\"") + key + "\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return fallback;
+  int colon = json.indexOf(':', idx + pat.length());
+  if (colon < 0) return fallback;
+  int p = colon + 1;
+  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\"')) p++;
+  if (p >= (int)json.length()) return fallback;
+  char c = json[p];
+  if (c != '-' && (c < '0' || c > '9')) return fallback;
+  return json.substring(p).toInt();
+}
+
+static inline float extractJsonFloat(const String& json, const char* key, float fallback = 0.0f) {
+  if (!key || !key[0]) return fallback;
+  String pat = String("\"") + key + "\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return fallback;
+  int colon = json.indexOf(':', idx + pat.length());
+  if (colon < 0) return fallback;
+  int p = colon + 1;
+  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\"')) p++;
+  if (p >= (int)json.length()) return fallback;
+  char c = json[p];
+  if (c != '-' && c != '.' && (c < '0' || c > '9')) return fallback;
+  return json.substring(p).toFloat();
+}
+
+static inline bool extractJsonBool(const String& json, const char* key, bool fallback = false) {
+  if (!key || !key[0]) return fallback;
+  String pat = String("\"") + key + "\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return fallback;
+  int colon = json.indexOf(':', idx + pat.length());
+  if (colon < 0) return fallback;
+  int p = colon + 1;
+  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t')) p++;
+  if (json.startsWith("true", p) || json.startsWith("1", p)) return true;
+  if (json.startsWith("false", p) || json.startsWith("0", p)) return false;
+  return fallback;
+}
+
+static inline String extractJsonObject(const String& json, const char* key) {
+  if (!key || !key[0]) return "";
+  String pat = String("\"") + key + "\"";
+  int idx = json.indexOf(pat);
+  if (idx < 0) return "";
+  int colon = json.indexOf(':', idx + pat.length());
+  if (colon < 0) return "";
+  int p = colon + 1;
+  while (p < (int)json.length() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) p++;
+  if (p >= (int)json.length() || json[p] != '{') return "";
+  int depth = 0;
+  bool inStr = false;
+  for (int i = p; i < (int)json.length(); i++) {
+    char c = json[i];
+    if (c == '\\' && inStr) { i++; continue; }
+    if (c == '\"') inStr = !inStr;
+    if (inStr) continue;
+    if (c == '{') depth++;
+    else if (c == '}') {
+      depth--;
+      if (depth == 0) return json.substring(p, i + 1);
+    }
+  }
+  return "";
 }
 
 // Konversi daftar CSV ID Proyek Spanda ("sp-a1b2c3d4,sp-99887766") menjadi array JSON valid
@@ -228,6 +347,47 @@ static inline String buildTelemetryJson(const String& projectId, const Telemetry
   return j;
 }
 
+// Eksekutor bawaan untuk perintah GPIO/LED/PWM/Relay aman dengan Strapping Pin Guard
+static inline bool applySafeGpioCommand(WidgetTarget target, const String& payloadJson) {
+  if (target != TARGET_LED && target != TARGET_GPIO && target != TARGET_PWM && target != TARGET_RELAY) {
+    return false;
+  }
+  String mode = extractJsonString(payloadJson, "mode", "gpio");
+  if (mode == "mcp") return false; // Biarkan handler I2C MCP23017 pengguna menanganinya
+
+  int8_t pin = (int8_t)extractJsonInt(payloadJson, "pin", -1);
+  if (!isSafeLocalPin(pin)) return false;
+
+  // PWM duty (0..100%)
+  if (payloadJson.indexOf("\"duty\"") >= 0) {
+    long duty = extractJsonInt(payloadJson, "duty", 0);
+    if (duty < 0) duty = 0;
+    if (duty > 100) duty = 100;
+    pinMode(pin, OUTPUT);
+    analogWrite(pin, (int)((duty * 255L) / 100L));
+    return true;
+  }
+
+  // Relay / Buzzer Pulse (ms)
+  long pulseMs = extractJsonInt(payloadJson, "pulseMs", 0);
+  if (pulseMs > 0 && payloadJson.indexOf("\"val\"") >= 0) {
+    if (pulseMs > 10000) pulseMs = 10000;
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+    delay((uint32_t)pulseMs);
+    digitalWrite(pin, LOW);
+    return true;
+  }
+
+  // Digital ON/OFF
+  bool st = (payloadJson.indexOf("\"val\"") >= 0)
+    ? (extractJsonInt(payloadJson, "val", 0) != 0)
+    : extractJsonBool(payloadJson, "state", false);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, st ? HIGH : LOW);
+  return true;
+}
+
 // Kontainer Multi-Sensor Bawaan (hingga 64 sensor / kanal analog CD74HC4067 / I2C sekaligus)
 class SensorFeed {
 public:
@@ -262,6 +422,33 @@ public:
     return true;
   }
 
+  // Helper khusus 16 kanal analog CD74HC4067 / ADC (ch0..ch15 dalam mV)
+  bool setChannel(uint8_t ch, float millivolts) {
+    if (ch > 15) return false;
+    char keyBuf[8];
+    snprintf(keyBuf, sizeof(keyBuf), "ch%u", (unsigned)ch);
+    return set(keyBuf, millivolts);
+  }
+
+  bool remove(const char* key) {
+    if (!key || key[0] == '\0') return false;
+    for (uint8_t i = 0; i < MAX_SENSORS; i++) {
+      if (_items[i].used && strncmp(_items[i].key, key, sizeof(_items[i].key)) == 0) {
+        _items[i].used = false;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  uint8_t count() const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < MAX_SENSORS; i++) {
+      if (_items[i].used) n++;
+    }
+    return n;
+  }
+
   String toJsonObject() const {
     String j = "{";
     bool first = true;
@@ -284,3 +471,8 @@ private:
 #endif
 
 } // namespace SpandaProto
+
+// Sertakan otomatis klien Cloud Spanda Mandiri pada target Arduino ESP32
+#if defined(ARDUINO) && defined(ESP32) && !defined(SPANDA_NO_CLOUD_CLIENT)
+  #include "SpandaCloudClient.h"
+#endif
